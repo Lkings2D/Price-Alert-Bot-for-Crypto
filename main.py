@@ -21,8 +21,11 @@ UUID = os.getenv("SECRET_UUID")
 
 SUPPORTED_COINS = ["NAS100", "MUU", "ETH"]
 
-MEXC_SYMBOLS = {coin: f"{coin}USDT" for coin in SUPPORTED_COINS if coin != "XAG"}
-MEXC_FUTURES_SYMBOLS = {"XAG": "SILVER_USDT"}
+MEXC_SYMBOLS = {coin: f"{coin}USDT" for coin in SUPPORTED_COINS if coin not in {"MUU", "NAS100"}}
+MEXC_FUTURES_SYMBOLS = {
+    "MUU": "MUU_USDT",
+    "NAS100": "NAS100_USDT",
+}
 
 @app.api_route("/health", methods=["GET", "HEAD"])
 async def health():
