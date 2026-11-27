@@ -19,12 +19,13 @@ WEBHOOK = os.getenv("DISCORD_WEBHOOK")
 PASSWORD = os.getenv("DASH_PASSWORD")
 UUID = os.getenv("SECRET_UUID")
 
-SUPPORTED_COINS = ["NAS100", "MUU", "ETH"]
+SUPPORTED_COINS = ["NAS100", "MUU", "ETH", "WTI"]
 
-MEXC_SYMBOLS = {coin: f"{coin}USDT" for coin in SUPPORTED_COINS if coin not in {"MUU", "NAS100"}}
+MEXC_SYMBOLS = {coin: f"{coin}USDT" for coin in SUPPORTED_COINS if coin not in {"MUU", "NAS100", "WTI"}}
 MEXC_FUTURES_SYMBOLS = {
     "MUU": "MUU_USDT",
     "NAS100": "NAS100_USDT",
+    "WTI": "USOIL_USDT",
 }
 
 @app.api_route("/health", methods=["GET", "HEAD"])

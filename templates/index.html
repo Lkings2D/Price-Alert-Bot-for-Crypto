@@ -76,7 +76,7 @@
             <input type="hidden" name="kind" value="crypto">
             <select name="coin">
                 {% for c in coins %}
-                    <option value="{{ c }}">{{ c }}/USDT</option>
+                    <option value="{{ c }}">{% if c == 'WTI' %}WTI Crude Oil{% else %}{{ c }}/USDT{% endif %}</option>
                 {% endfor %}
             </select>
             <input type="number" step="any" name="price" placeholder="Target price (USD)" required>
