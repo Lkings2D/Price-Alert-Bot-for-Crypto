@@ -4,9 +4,11 @@ from fastapi.templating import Jinja2Templates
 
 import asyncio
 import json
+import ssl
 import requests
 import os
 import websockets
+import certifi
 from websockets.exceptions import WebSocketException
 
 app = FastAPI()
@@ -20,14 +22,8 @@ WEBHOOK = os.getenv("DISCORD_WEBHOOK")
 PASSWORD = os.getenv("DASH_PASSWORD")
 UUID = os.getenv("SECRET_UUID")
 
-SUPPORTED_COINS = ["NAS100", "MUU", "ETH", "WTI"]
-
-MEXC_SYMBOLS = {coin: f"{coin}USDT" for coin in SUPPORTED_COINS if coin not in {"MUU", "NAS100", "WTI"}}
-MEXC_FUTURES_SYMBOLS = {
-    "MUU": "MUU_USDT",
-    "NAS100": "NAS100_USDT",
-    "WTI": "USOIL_USDT",
-}
+SUPPORTED_COINS = ["ETH"]
+BINANCE_SPOT_SYMBOLS = {"ETH": "ETHUSDT"}
 
 @app.api_route("/health", methods=["GET", "HEAD"])
 async def health():
@@ -131,23 +127,13 @@ async def remove_alert(
 
     """)
 
-def parse_spot_trades(message):
-    spot_coins = {symbol: coin for coin, symbol in MEXC_SYMBOLS.items()}
+def parse_binance_trade(message):
+    spot_coins = {symbol: coin for coin, symbol in BINANCE_SPOT_SYMBOLS.items()}
     coin = spot_coins.get(message.get("s"))
-    if not coin:
+    if not coin or message.get("e") != "trade":
         return []
 
-    deals = message.get("d", {}).get("dealsList", [])
-    return [(coin, float(deal["p"])) for deal in deals]
-
-
-def parse_futures_trades(message):
-    futures_coins = {symbol: coin for coin, symbol in MEXC_FUTURES_SYMBOLS.items()}
-    coin = futures_coins.get(message.get("symbol"))
-    if not coin or message.get("channel") != "push.deal":
-        return []
-
-    return [(coin, float(deal["p"])) for deal in message.get("data", [])]
+    return [(coin, float(message["p"]))]
 
 
 async def handle_trade(coin, current):
@@ -175,6 +161,7 @@ async def handle_trade(coin, current):
                 timeout=10,
             )
             response.raise_for_status()
+            print(f"{coin} alert sent to Discord at ${current:,.2f}")
         except requests.RequestException as webhook_error:
             print(f"Discord webhook error: {webhook_error}")
             continue
@@ -183,21 +170,19 @@ async def handle_trade(coin, current):
             alerts.remove(alert)
 
 
-async def monitor_trade_stream(url, subscriptions, parse_message, stream_name):
+async def monitor_trade_stream(url, parse_message, stream_name):
     while True:
         try:
-            async with websockets.connect(url, ping_interval=None) as websocket:
-                for subscription in subscriptions:
-                    await websocket.send(json.dumps(subscription))
-
+            ssl_context = ssl.create_default_context(cafile=certifi.where())
+            async with websockets.connect(
+                url,
+                ping_interval=20,
+                ping_timeout=20,
+                ssl=ssl_context,
+            ) as websocket:
+                print(f"{stream_name} trade stream connected")
                 while True:
-                    try:
-                        raw_message = await asyncio.wait_for(websocket.recv(), timeout=20)
-                    except asyncio.TimeoutError:
-                        await websocket.send(json.dumps({"method": "ping"}))
-                        continue
-
-                    message = json.loads(raw_message)
+                    message = json.loads(await websocket.recv())
                     for coin, price in parse_message(message):
                         await handle_trade(coin, price)
         except (
@@ -216,29 +201,12 @@ async def monitor_trade_stream(url, subscriptions, parse_message, stream_name):
 
 @app.on_event("startup")
 async def startup():
-    spot_symbols = list(MEXC_SYMBOLS.values())
-    futures_symbols = list(MEXC_FUTURES_SYMBOLS.values())
     app.state.trade_stream_tasks = [
         asyncio.create_task(
             monitor_trade_stream(
-                "wss://wbs-api.mexc.com/ws",
-                [{
-                    "method": "SUBSCRIPTION",
-                    "params": [f"spot@public.deals.v3.api@{symbol}" for symbol in spot_symbols],
-                }],
-                parse_spot_trades,
-                "MEXC spot",
-            )
-        ),
-        asyncio.create_task(
-            monitor_trade_stream(
-                "wss://contract.mexc.com/edge",
-                [
-                    {"method": "sub.deal", "param": {"symbol": symbol}}
-                    for symbol in futures_symbols
-                ],
-                parse_futures_trades,
-                "MEXC futures",
+                "wss://stream.binance.com:9443/ws/ethusdt@trade",
+                parse_binance_trade,
+                "Binance ETH spot",
             )
         ),
     ]
