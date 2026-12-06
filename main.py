@@ -17,6 +17,7 @@ templates = Jinja2Templates(directory="templates")
 
 
 alerts = []
+_discord_retry_at = 0.0
 
 WEBHOOK = os.getenv("DISCORD_WEBHOOK")
 PASSWORD = os.getenv("DASH_PASSWORD")
@@ -145,6 +146,9 @@ def parse_bybit_trade(message):
 
 
 async def handle_trade(coin, current):
+    global _discord_retry_at
+    loop = asyncio.get_running_loop()
+
     for alert in list(alerts):
         if alert["coin"] != coin:
             continue
@@ -153,6 +157,9 @@ async def handle_trade(coin, current):
         direction = alert.get("direction", "down")
         reached = current <= alert_price if direction == "down" else current >= alert_price
         if not reached:
+            continue
+
+        if loop.time() < _discord_retry_at:
             continue
 
         if not WEBHOOK:
@@ -168,10 +175,22 @@ async def handle_trade(coin, current):
                 json={"content": msg},
                 timeout=10,
             )
+            if response.status_code == 429:
+                try:
+                    retry_after = float(response.headers.get("Retry-After", "10"))
+                except (TypeError, ValueError):
+                    retry_after = 10.0
+                retry_after = max(retry_after, 0.0)
+                _discord_retry_at = loop.time() + retry_after
+                print(f"Discord webhook rate limited; retrying after {retry_after:.1f} seconds")
+                continue
+
             response.raise_for_status()
             print(f"{coin} alert sent to Discord at ${current:,.2f}")
         except requests.RequestException as webhook_error:
-            print(f"Discord webhook error: {webhook_error}")
+            status_code = getattr(getattr(webhook_error, "response", None), "status_code", None)
+            error_detail = f"HTTP {status_code}" if status_code else type(webhook_error).__name__
+            print(f"Discord webhook error: {error_detail}")
             continue
 
         if alert in alerts:
