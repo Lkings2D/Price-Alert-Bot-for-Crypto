@@ -3,8 +3,11 @@ from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
 
 import asyncio
+import json
 import requests
 import os
+import websockets
+from websockets.exceptions import WebSocketException
 
 app = FastAPI()
 
@@ -12,8 +15,6 @@ templates = Jinja2Templates(directory="templates")
 
 
 alerts = []
-# Track previous prices for each coin
-previous_prices = {}
 
 WEBHOOK = os.getenv("DISCORD_WEBHOOK")
 PASSWORD = os.getenv("DASH_PASSWORD")
@@ -130,92 +131,122 @@ async def remove_alert(
 
     """)
 
-# POLL MEXC PRICES
+def parse_spot_trades(message):
+    spot_coins = {symbol: coin for coin, symbol in MEXC_SYMBOLS.items()}
+    coin = spot_coins.get(message.get("s"))
+    if not coin:
+        return []
 
-async def price_loop():
+    deals = message.get("d", {}).get("dealsList", [])
+    return [(coin, float(deal["p"])) for deal in deals]
 
-    while True:
 
+def parse_futures_trades(message):
+    futures_coins = {symbol: coin for coin, symbol in MEXC_FUTURES_SYMBOLS.items()}
+    coin = futures_coins.get(message.get("symbol"))
+    if not coin or message.get("channel") != "push.deal":
+        return []
+
+    return [(coin, float(deal["p"])) for deal in message.get("data", [])]
+
+
+async def handle_trade(coin, current):
+    for alert in list(alerts):
+        if alert["coin"] != coin:
+            continue
+
+        alert_price = alert["price"]
+        direction = alert.get("direction", "down")
+        reached = current <= alert_price if direction == "down" else current >= alert_price
+        if not reached:
+            continue
+
+        if not WEBHOOK:
+            print("Discord webhook error: DISCORD_WEBHOOK is not configured")
+            continue
+
+        mention = f"<@{UUID}> " if UUID else ""
+        msg = f"{mention}{coin} hit ${alert_price:,} (now ${current:,})"
         try:
-
-
-            symbols = list(MEXC_SYMBOLS.values())
-            response = requests.get(
-                "https://api.mexc.com/api/v3/ticker/price",
-                params={"symbols": str(symbols).replace("'", '"').replace(" ", "")},
-                timeout=10
+            response = await asyncio.to_thread(
+                requests.post,
+                WEBHOOK,
+                json={"content": msg},
+                timeout=10,
             )
             response.raise_for_status()
+        except requests.RequestException as webhook_error:
+            print(f"Discord webhook error: {webhook_error}")
+            continue
 
-            data = response.json()
-            prices = {entry["symbol"]: float(entry["price"]) for entry in data}
+        if alert in alerts:
+            alerts.remove(alert)
 
-            for coin, symbol in MEXC_FUTURES_SYMBOLS.items():
-                response = requests.get(
-                    "https://contract.mexc.com/api/v1/contract/ticker",
-                    params={"symbol": symbol},
-                    timeout=10
-                )
-                response.raise_for_status()
-                ticker = response.json()
-                if ticker.get("success") and ticker.get("data", {}).get("lastPrice") is not None:
-                    prices[symbol] = float(ticker["data"]["lastPrice"])
 
-            print("Prices:", {
-                coin: prices.get(MEXC_SYMBOLS.get(coin, MEXC_FUTURES_SYMBOLS.get(coin)))
-                for coin in SUPPORTED_COINS
-            })
+async def monitor_trade_stream(url, subscriptions, parse_message, stream_name):
+    while True:
+        try:
+            async with websockets.connect(url, ping_interval=None) as websocket:
+                for subscription in subscriptions:
+                    await websocket.send(json.dumps(subscription))
 
-            triggered = []
+                while True:
+                    try:
+                        raw_message = await asyncio.wait_for(websocket.recv(), timeout=20)
+                    except asyncio.TimeoutError:
+                        await websocket.send(json.dumps({"method": "ping"}))
+                        continue
 
-            for alert in alerts:
-                coin = alert["coin"]
-                symbol = MEXC_SYMBOLS.get(coin, MEXC_FUTURES_SYMBOLS.get(coin))
-                current = prices.get(symbol)
-                alert_price = alert["price"]
-                direction = alert.get("direction", "down")
+                    message = json.loads(raw_message)
+                    for coin, price in parse_message(message):
+                        await handle_trade(coin, price)
+        except (
+            WebSocketException,
+            OSError,
+            asyncio.TimeoutError,
+            json.JSONDecodeError,
+            ValueError,
+            KeyError,
+            TypeError,
+            AttributeError,
+        ) as stream_error:
+            print(f"{stream_name} trade stream error: {stream_error}; reconnecting in 5 seconds")
+            await asyncio.sleep(5)
 
-                prev = previous_prices.get(coin)
-                crossed = False
-                if prev is not None and current is not None:
-                    if direction == "down":
-                        # If previous price was above alert and now is <= alert, trigger
-                        if prev > alert_price and current <= alert_price:
-                            crossed = True
-                    elif direction == "up":
-                        # If previous price was below alert and now is >= alert, trigger
-                        if prev < alert_price and current >= alert_price:
-                            crossed = True
 
-                if crossed:
-                    if direction == "down":
-                        msg = f"<@{UUID}> {coin} hit ${alert_price:,} (now ${current:,})"
-                    else:
-                        msg = f"<@{UUID}> {coin} hit ${alert_price:,} (now ${current:,})"
-                    requests.post(
-                        WEBHOOK,
-                        json={"content": msg}
-                    )
-                    triggered.append(alert)
-
-            # Update previous prices for all coins
-            for coin in SUPPORTED_COINS:
-                symbol = MEXC_SYMBOLS.get(coin, MEXC_FUTURES_SYMBOLS.get(coin))
-                price = prices.get(symbol)
-                if price is not None:
-                    previous_prices[coin] = price
-
-            for t in triggered:
-                if t in alerts:
-                    alerts.remove(t)
-
-        except Exception as e:
-            print(f"Price fetch error: {e}")
-
-        await asyncio.sleep(10)
-
-# START PRICE LOOP
 @app.on_event("startup")
 async def startup():
+    spot_symbols = list(MEXC_SYMBOLS.values())
+    futures_symbols = list(MEXC_FUTURES_SYMBOLS.values())
+    app.state.trade_stream_tasks = [
+        asyncio.create_task(
+            monitor_trade_stream(
+                "wss://wbs-api.mexc.com/ws",
+                [{
+                    "method": "SUBSCRIPTION",
+                    "params": [f"spot@public.deals.v3.api@{symbol}" for symbol in spot_symbols],
+                }],
+                parse_spot_trades,
+                "MEXC spot",
+            )
+        ),
+        asyncio.create_task(
+            monitor_trade_stream(
+                "wss://contract.mexc.com/edge",
+                [
+                    {"method": "sub.deal", "param": {"symbol": symbol}}
+                    for symbol in futures_symbols
+                ],
+                parse_futures_trades,
+                "MEXC futures",
+            )
+        ),
+    ]
 
-    asyncio.create_task(price_loop())
+
+@app.on_event("shutdown")
+async def shutdown():
+    tasks = getattr(app.state, "trade_stream_tasks", [])
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
