@@ -23,7 +23,7 @@ PASSWORD = os.getenv("DASH_PASSWORD")
 UUID = os.getenv("SECRET_UUID")
 
 SUPPORTED_COINS = ["ETH"]
-BINANCE_SPOT_SYMBOLS = {"ETH": "ETHUSDT"}
+BYBIT_SPOT_SYMBOLS = {"ETH": "ETHUSDT"}
 
 @app.api_route("/health", methods=["GET", "HEAD"])
 async def health():
@@ -127,13 +127,21 @@ async def remove_alert(
 
     """)
 
-def parse_binance_trade(message):
-    spot_coins = {symbol: coin for coin, symbol in BINANCE_SPOT_SYMBOLS.items()}
-    coin = spot_coins.get(message.get("s"))
-    if not coin or message.get("e") != "trade":
+def parse_bybit_trade(message):
+    spot_coins = {symbol: coin for coin, symbol in BYBIT_SPOT_SYMBOLS.items()}
+    trades = message.get("data", [])
+    if not isinstance(trades, list):
         return []
 
-    return [(coin, float(message["p"]))]
+    parsed_trades = []
+    for trade in trades:
+        if not isinstance(trade, dict):
+            continue
+        coin = spot_coins.get(trade.get("s"))
+        price = trade.get("p")
+        if coin is not None and price is not None:
+            parsed_trades.append((coin, float(price)))
+    return parsed_trades
 
 
 async def handle_trade(coin, current):
@@ -180,11 +188,42 @@ async def monitor_trade_stream(url, parse_message, stream_name):
                 ping_timeout=20,
                 ssl=ssl_context,
             ) as websocket:
+                await websocket.send(json.dumps({
+                    "op": "subscribe",
+                    "args": ["publicTrade.ETHUSDT"],
+                }))
                 print(f"{stream_name} trade stream connected")
+                loop = asyncio.get_running_loop()
+                next_heartbeat = loop.time() + 20
                 while True:
-                    message = json.loads(await websocket.recv())
+                    try:
+                        raw_message = await asyncio.wait_for(
+                            websocket.recv(),
+                            timeout=max(0, next_heartbeat - loop.time()),
+                        )
+                    except asyncio.TimeoutError:
+                        raw_message = None
+
+                    if loop.time() >= next_heartbeat:
+                        await websocket.send(json.dumps({"op": "ping"}))
+                        next_heartbeat = loop.time() + 20
+
+                    if raw_message is None:
+                        continue
+
+                    message = json.loads(raw_message)
+                    if message.get("op") == "subscribe":
+                        if message.get("success"):
+                            print(f"{stream_name} trade stream subscribed")
+                        else:
+                            raise OSError(
+                                f"{stream_name} subscription failed: {message.get('ret_msg')}"
+                            )
+                        continue
                     for coin, price in parse_message(message):
                         await handle_trade(coin, price)
+        except asyncio.CancelledError:
+            raise
         except (
             WebSocketException,
             OSError,
@@ -204,9 +243,9 @@ async def startup():
     app.state.trade_stream_tasks = [
         asyncio.create_task(
             monitor_trade_stream(
-                "wss://stream.binance.com:9443/ws/ethusdt@trade",
-                parse_binance_trade,
-                "Binance ETH spot",
+                "wss://stream.bybit.com/v5/public/spot",
+                parse_bybit_trade,
+                "Bybit ETH spot",
             )
         ),
     ]
